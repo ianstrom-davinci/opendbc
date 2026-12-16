@@ -4,7 +4,7 @@ import unittest
 from opendbc.can import CANPacker
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.honda.interface import CarInterface
-from opendbc.car.honda.mdx_replay import MdxHandoff, MdxReplayReader, Observation, Phase
+from opendbc.car.honda.mdx_replay import Capture, MdxHandoff, MdxReplayReader, Observation, Phase, Source
 from opendbc.car.honda.values import CAR, DBC
 
 
@@ -21,6 +21,12 @@ def mdx_params(model=CAR.ACURA_MDX_4G, alpha=True, alt_brake=True):
 MS = 1_000_000
 
 
+def synthetic(t, ready, relay):
+  # Test input only; a recorded run must use original independent channels.
+  return dict(safety_capture=Capture(Source.SAFETY_STATE, t, t, ready),
+              relay_capture=None if relay is None else Capture(Source.RELAY_SENSOR, t, t, relay))
+
+
 class TestMdxHandoff(unittest.TestCase):
   def setUp(self):
     self.h = MdxHandoff(mdx_params()[0])
@@ -28,7 +34,7 @@ class TestMdxHandoff(unittest.TestCase):
   def sample(self, ms, *, stock=True, split=False, camera=True, ready=True, healthy=True, marker=False, tx=False,
              relay=True, timeout=False):
     return self.h.observe(Observation(ms * MS, camera, split, stock, healthy, ready, marker, tx,
-                                     relay_open=relay, relay_timed_out=timeout))
+                                     relay_open=relay, relay_timed_out=timeout, **synthetic(ms * MS, ready, relay)))
 
   def prime(self):
     self.sample(0, split=True, ready=False, relay=False)
@@ -186,7 +192,7 @@ class TestMdxReplayReader(unittest.TestCase):
     return self.packer[1].make_can_msg('ACC_CONTROL', 1, signals)
 
   def feed(self, t, frames, **kwargs):
-    return self.reader.update(t * MS, frames, car_state=self.cs, safety_ready=True, **kwargs)
+    return self.reader.update(t * MS, frames, car_state=self.cs, safety_ready=True, **synthetic(t * MS, True, kwargs.get('relay_open')), **kwargs)
 
   def test_buses_and_echo(self):
     for t in range(0, 270, 10):
@@ -243,3 +249,71 @@ class TestMdxReplayReader(unittest.TestCase):
     for signal in ('ACC_FAULTED', 'AEB_STATUS', 'AEB_BRAKING', 'AEB_PREPARE'):
       self.setUp()
       self.assertEqual(self.feed(0, [self.acc(**{signal: 1})]), Phase.FAULT)
+
+
+class TestAcquisitionContract(unittest.TestCase):
+  def setUp(self):
+    self.reader = MdxReplayReader(mdx_params()[0])
+    self.h = self.reader.handoff
+    self.cs = structs.CarState(canValid=True)
+
+  def sample(self, t, **changes):
+    args = dict(time_ns=t, camera_rx=True, split_rx=False, stock_rx=True, healthy=True, safety_ready=True, relay_open=True,
+                **synthetic(t, True, True))
+    args.update(changes)
+    return self.h.observe(Observation(**args))
+
+  def test_no_unstamped_readiness(self):
+    for missing in ({'safety_capture': None}, {'relay_capture': None}, {'relay_capture': None, 'safety_capture': None}):
+      self.setUp()
+      for t in range(0, 650, 10):
+        self.assertEqual(self.sample(t * MS, **missing), Phase.OBSERVING)
+      self.assertEqual(self.sample(650 * MS, handoff_marker=True, **missing), Phase.FAULT)
+
+  def test_invalid_capture_latches(self):
+    for key, channel, wrong in [('safety_capture', Source.SAFETY_STATE, Source.RELAY_SENSOR),
+                                 ('relay_capture', Source.RELAY_SENSOR, Source.SAFETY_STATE)]:
+      for bad in (Capture(channel, 0, 999999999, True), Capture(channel, 60 * MS, 999999999, True),
+                  Capture(wrong, 50 * MS, 999999999, True), Capture(channel, 50 * MS, 999999999, False),
+                  Capture(channel, 40 * MS, 999999999, True), Capture(channel, 50 * MS, 40 * MS, True),
+                  Capture(channel, 50 * MS, -1, True), Capture(channel, 50 * MS, True, True), True):
+        with self.subTest(key=key, bad=bad):
+          self.setUp()
+          self.sample(40 * MS)
+          self.assertEqual(self.sample(50 * MS, **{key: bad}), Phase.FAULT)
+          reason = self.h.reason
+          self.assertEqual(self.sample(60 * MS), Phase.FAULT)
+          self.assertEqual(self.h.reason, reason)
+
+  def test_missing_captures_after_marker(self):
+    for key in ('safety_capture', 'relay_capture'):
+      self.setUp()
+      for t in range(0, 510, 10):
+        self.sample(t * MS)
+      self.assertEqual(self.sample(510 * MS, handoff_marker=True), Phase.CONFIRMING)
+      self.assertEqual(self.sample(520 * MS, **{key: None}), Phase.FAULT)
+
+  def test_replayed_batch_time_cannot_rewrite_capture(self):
+    self.sample(10 * MS)
+    self.assertEqual(self.sample(20 * MS, **synthetic(10 * MS, True, True)), Phase.FAULT)
+
+  def test_malformed_unrelated_frame_or_iterator(self):
+    def broken():
+      yield (1, b'', 1)
+      raise RuntimeError()
+    for frames in ([None], None, [(1,)], [(False, b'', 1)], [(1, None, 1)], [(-1, b'', 2)], [(1, b'', 256)],
+                   [(1, b'x' * 65, 2)], {'bad': 1}, b'', broken(), [(1, b'', 1)] * 513):
+      self.setUp()
+      self.assertEqual(self.reader.update(0, frames, car_state=self.cs, safety_ready=True, relay_open=True), Phase.FAULT)
+      self.assertEqual(self.reader.update(MS, [], car_state=self.cs, safety_ready=False), Phase.FAULT)
+
+  def test_noncritical_fault_or_invalid_health(self):
+    self.cs.carFaultedNonCritical = True
+    for cs in (self.cs, None):
+      self.setUp()
+      self.assertEqual(self.reader.update(0, [], car_state=cs, safety_ready=True), Phase.FAULT)
+
+  def test_malformed_time_or_flag(self):
+    for bad in ({'time_ns': True}, {'time_ns': float('nan')}, {'relay_open': 1}, {'safety_ready': 'false'}, {'healthy': 1}):
+      self.setUp()
+      self.assertEqual(self.sample(0, **bad), Phase.FAULT)

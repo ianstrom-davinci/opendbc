@@ -5,6 +5,7 @@ bus. The transition markers are recorded/simulated evidence, never requests to a
 """
 from dataclasses import dataclass
 from enum import Enum, auto
+from itertools import islice
 
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
@@ -21,6 +22,24 @@ class Phase(Enum):
   FAULT = auto()
 
 
+class Source(Enum):
+  SAFETY_STATE = auto()
+  RELAY_SENSOR = auto()
+
+
+@dataclass(frozen=True)
+class Capture:
+  """Original acquisition stamp and value, not the reader's delivery time.
+
+  Source identity is a contract with the recorder, not cryptographic proof. Never
+  manufacture a relay channel from actuator commands, silence or a fault's absence.
+  """
+  source: Source
+  time_ns: int
+  sequence: int
+  asserted: bool
+
+
 @dataclass(frozen=True)
 class Observation:
   # One recorded or simulated sample, chronologically ordered. No default for readiness.
@@ -35,6 +54,8 @@ class Observation:
   # Independent, current evidence, never inferred from bus silence or a marker.
   relay_open: bool | None = None
   relay_timed_out: bool = False
+  safety_capture: Capture | None = None
+  relay_capture: Capture | None = None
 
 
 class MdxHandoff:
@@ -68,6 +89,7 @@ class MdxHandoff:
     self.marker: int | None = None
     self.last_replacement: int | None = None
     self.gap_ns: int | None = None
+    self.last_capture: dict[Source, Capture] = {}
 
   def reject(self, reason: str) -> Phase:
     if self.phase != Phase.FAULT:
@@ -78,7 +100,14 @@ class MdxHandoff:
   def observe(self, event: Observation) -> Phase:
     if self.phase == Phase.FAULT:
       return self.phase
+    if not isinstance(event, Observation):
+      return self.reject('invalid observation')
     t = event.time_ns
+    if (type(t) is not int or any(type(x) is not bool for x in (event.camera_rx, event.split_rx, event.stock_rx, event.healthy,
+                                                               event.safety_ready, event.handoff_marker, event.replacement_tx,
+                                                               event.relay_timed_out)) or
+        (event.relay_open is not None and type(event.relay_open) is not bool)):
+      return self.reject('malformed observation')
     if t < 0 or (self.last_time is not None and not 0 < t - self.last_time <= self.MAX_SAMPLE_GAP):
       return self.reject('invalid time or missing samples')
     self.last_time = t
@@ -90,6 +119,24 @@ class MdxHandoff:
       return self.reject('relay evidence contradicts split traffic')
     if self.marker is not None and event.relay_open is not True:
       return self.reject('relay evidence lost during handoff')
+    # Strict offline screen, not an in-vehicle deadline. A repeated delivery,
+    # even with a new batch time, is not another independent observation.
+    complete = True
+    for channel, capture, value in ((Source.SAFETY_STATE, event.safety_capture, event.safety_ready),
+                                    (Source.RELAY_SENSOR, event.relay_capture, event.relay_open)):
+      if capture is None:
+        complete = False
+        continue
+      if (not isinstance(capture, Capture) or capture.source is not channel or type(capture.asserted) is not bool or
+          capture.asserted is not value or type(capture.time_ns) is not int or type(capture.sequence) is not int or
+          capture.sequence < 0 or capture.time_ns < 0 or not 0 <= t - capture.time_ns <= self.MAX_SAMPLE_GAP):
+        return self.reject('invalid or stale capture')
+      previous = self.last_capture.get(channel)
+      if previous is not None and (capture.sequence <= previous.sequence or capture.time_ns <= previous.time_ns):
+        return self.reject('repeated or reversed capture')
+      self.last_capture[channel] = capture
+    if self.marker is not None and not complete:
+      return self.reject('independent capture lost during handoff')
     # Evaluate gaps before a new frame can make its own stream look fresh again.
     if self.last_camera is not None and t - self.last_camera > self.MAX_CAMERA_AGE:
       if self.marker is not None:
@@ -114,7 +161,7 @@ class MdxHandoff:
     if self.marker is None:
       if event.replacement_tx:
         return self.reject('replacement before handoff')
-      if not (stock_fresh and camera_fresh and event.safety_ready and event.relay_open is True) or event.split_rx:
+      if not (complete and stock_fresh and camera_fresh and event.safety_ready and event.relay_open is True) or event.split_rx:
         self.good_since = None
         self.phase = Phase.OBSERVING
       else:
@@ -191,13 +238,31 @@ class MdxReplayReader:
     return True
 
   def update(self, time_ns, frames, *, car_state, safety_ready: bool, handoff_marker: bool = False,
-             replacement_tx: bool = False, relay_open: bool | None = None, relay_timed_out: bool = False):
-    healthy = (car_state.canValid and not car_state.canTimeout and not car_state.accFaulted and
-               not car_state.steerFaultPermanent and not car_state.steerFaultTemporary and not car_state.stockAeb and not car_state.stockFcw)
-    frames = tuple(frames)  # all three parsers must see the same batch, even for a generator
+             replacement_tx: bool = False, relay_open: bool | None = None, relay_timed_out: bool = False,
+             safety_capture: Capture | None = None, relay_capture: Capture | None = None):
+    if self.handoff.phase == Phase.FAULT:
+      return Phase.FAULT
+    if type(time_ns) is not int or time_ns < 0:
+      return self.handoff.reject('invalid batch time')
+    try:
+      flags = (car_state.canTimeout, car_state.accFaulted, car_state.steerFaultPermanent, car_state.steerFaultTemporary,
+               car_state.stockAeb, car_state.stockFcw, car_state.carFaultedNonCritical)
+      healthy = car_state.canValid is True and all(x is False for x in flags)
+      # Bound generator input, and validate even unrelated frames before any parser sees the batch.
+      if isinstance(frames, (str, bytes, bytearray, dict)):
+        return self.handoff.reject('malformed batch')
+      frames = tuple(islice(frames, 513))
+      if len(frames) > 512 or any(not isinstance(m, (list, tuple)) or len(m) != 3 or type(m[0]) is not int or
+                                  not 0 <= m[0] <= 0x1fffffff or not isinstance(m[1], bytes) or len(m[1]) > 64 or
+                                  type(m[2]) is not int or not 0 <= m[2] <= 255 for m in frames):
+        return self.handoff.reject('malformed batch')
+    except Exception:
+      # Treat a failed iterator or a missing health field as an incomplete acquisition.
+      return self.handoff.reject('unreadable batch or health')
     try:
       rx = [self._rx(parser, time_ns, frames) for parser in (self.camera, self.split, self.stock)]
     except ValueError as exc:
       return self.handoff.reject(str(exc))
     return self.handoff.observe(Observation(time_ns, *rx, healthy, safety_ready, handoff_marker, replacement_tx,
-                                             relay_open=relay_open, relay_timed_out=relay_timed_out))
+                                             relay_open=relay_open, relay_timed_out=relay_timed_out,
+                                             safety_capture=safety_capture, relay_capture=relay_capture))
