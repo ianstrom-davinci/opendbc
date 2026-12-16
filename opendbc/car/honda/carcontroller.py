@@ -119,6 +119,10 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.last_torque = 0.0
 
   def update(self, CC, CC_SP, CS, now_nanos):
+    if self.CP.carFingerprint == CAR.ACURA_MDX_4G:
+      # No actuation in this development build, including direct interface calls in a replay.
+      return structs.CarControl.Actuators(), []
+
     MadsCarController.update_mads(self, self.CP, CC, CC_SP)
     actuators = CC.actuators
     hud_control = CC.hudControl

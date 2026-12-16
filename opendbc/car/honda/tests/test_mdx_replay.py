@@ -1,0 +1,245 @@
+"""No hardware, networking, diagnostic messages or recorded identifiers."""
+import unittest
+
+from opendbc.can import CANPacker
+from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.honda.interface import CarInterface
+from opendbc.car.honda.mdx_replay import MdxHandoff, MdxReplayReader, Observation, Phase
+from opendbc.car.honda.values import CAR, DBC
+
+
+def mdx_params(model=CAR.ACURA_MDX_4G, alpha=True, alt_brake=True):
+  fp = gen_empty_fingerprint()
+  fp[1][0x1A3] = 8
+  if alt_brake:
+    fp[1][0x1BE] = 3
+  cp = CarInterface.get_params(model, fp, [], alpha, False, False)
+  cp_sp = CarInterface.get_params_sp(cp, model, fp, [], alpha, False, False)
+  return cp, cp_sp
+
+
+MS = 1_000_000
+
+
+class TestMdxHandoff(unittest.TestCase):
+  def setUp(self):
+    self.h = MdxHandoff(mdx_params()[0])
+
+  def sample(self, ms, *, stock=True, split=False, camera=True, ready=True, healthy=True, marker=False, tx=False,
+             relay=True, timeout=False):
+    return self.h.observe(Observation(ms * MS, camera, split, stock, healthy, ready, marker, tx,
+                                     relay_open=relay, relay_timed_out=timeout))
+
+  def prime(self):
+    self.sample(0, split=True, ready=False, relay=False)
+    for t in range(10, 260, 10):
+      self.assertEqual(self.sample(t, stock=t % 20 == 0), Phase.OBSERVING)
+    self.assertEqual(self.sample(260), Phase.READY)
+
+  def quiet(self):
+    self.prime()
+    self.assertEqual(self.sample(270, marker=True), Phase.CONFIRMING)
+    for t in (280, 290, 300):
+      self.assertEqual(self.sample(t, stock=False), Phase.CONFIRMING)
+    self.assertEqual(self.sample(310, stock=False), Phase.QUIET)
+
+  def test_scope(self):
+    for kwargs in ({'alpha': False}, {'alt_brake': False}, {'model': CAR.ACURA_MDX_4G_MMR}, {'model': CAR.ACURA_RDX_3G},
+                   {'model': CAR.HONDA_CIVIC_2022}, {'model': CAR.HONDA_CIVIC}):
+      with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+        MdxHandoff(mdx_params(**kwargs)[0])
+
+  def test_confirmed_transition(self):
+    self.quiet()
+    self.assertEqual(self.sample(320, stock=False, tx=True), Phase.REPLACEMENT)
+    self.assertEqual(self.h.gap_ns, 50 * MS)
+    for t in range(330, 1000, 10):
+      self.assertEqual(self.sample(t, stock=False, tx=t % 20 == 0), Phase.REPLACEMENT)
+
+  def test_late_boot_needs_longer_observation(self):
+    for t in range(0, 500, 10):
+      self.assertEqual(self.sample(t, stock=t % 20 == 0), Phase.OBSERVING)
+    self.assertEqual(self.sample(500), Phase.READY)
+
+  def test_timers_cannot_replace_evidence(self):
+    for missing in ('stock', 'camera', 'ready'):
+      self.setUp()
+      for t in range(0, 1000, 10):
+        self.assertEqual(self.sample(t, **{missing: False}), Phase.OBSERVING)
+
+  def test_no_relay_evidence_or_never_open(self):
+    for relay in (None, False):
+      self.setUp()
+      for t in range(0, 800, 10):
+        self.assertEqual(self.sample(t, relay=relay), Phase.OBSERVING)
+      self.assertEqual(self.sample(800, relay=relay, marker=True), Phase.FAULT)
+
+  def test_relay_loss_at_each_stage(self):
+    for relay in (None, False):
+      for stop in (270, 280, 320, 330):
+        with self.subTest(relay=relay, stop=stop):
+          self.setUp()
+          self.prime()
+          for t in range(270, stop + 1, 10):
+            self.sample(t, marker=t == 270, stock=t == 270, tx=t == 320, relay=relay if t == stop else True)
+          self.assertEqual(self.h.phase, Phase.FAULT)
+          self.assertEqual(self.sample(stop + 10, stock=False), Phase.FAULT)
+
+  def test_recorded_timeout_latches(self):
+    self.quiet()
+    self.assertEqual(self.sample(320, stock=False, timeout=True, tx=True), Phase.FAULT)
+    self.assertIn('relay timeout', self.h.reason)
+    self.assertEqual(self.sample(330, stock=False), Phase.FAULT)
+
+  def test_contradictory_relay_evidence(self):
+    self.assertEqual(self.sample(0, split=True, relay=True), Phase.FAULT)
+    self.assertIn('contradicts', self.h.reason)
+
+  def test_returning_camera_does_not_erase_gap(self):
+    self.prime()
+    self.sample(270, marker=True)
+    self.sample(290, stock=False, camera=False)
+    self.assertEqual(self.sample(310, stock=False), Phase.FAULT)
+    self.assertIn('camera', self.h.reason)
+
+  def test_gap_before_marker_restarts_observation(self):
+    self.prime()
+    self.sample(280, stock=False)
+    self.assertEqual(self.sample(300), Phase.OBSERVING)
+    self.assertEqual(self.sample(310, marker=True), Phase.FAULT)
+
+  def test_stock_reappears_at_silence_boundary(self):
+    self.prime()
+    self.sample(270, marker=True)
+    self.sample(290, stock=False)
+    self.assertEqual(self.sample(310), Phase.FAULT)
+
+  def test_split_stream_reappears(self):
+    self.prime()
+    self.assertEqual(self.sample(270, split=True, relay=False), Phase.OBSERVING)
+    self.assertEqual(self.sample(280, marker=True), Phase.FAULT)
+
+  def test_gap_rejected_and_latched(self):
+    self.quiet()
+    for t in range(320, 390, 10):
+      self.assertEqual(self.sample(t, stock=False), Phase.QUIET)
+    self.assertEqual(self.sample(390, stock=False, tx=True), Phase.FAULT)
+    self.assertIn('gap', self.h.reason)
+    self.assertEqual(self.sample(400), Phase.FAULT)
+
+  def test_stream_overlap_and_unconfirmed_silence(self):
+    for stock in (True, False):
+      self.setUp()
+      self.prime()
+      self.sample(270, marker=True)
+      self.assertEqual(self.sample(280, stock=stock, tx=True), Phase.FAULT)
+
+  def test_stock_resumes(self):
+    self.quiet()
+    self.sample(320, stock=False, tx=True)
+    self.assertEqual(self.sample(330), Phase.FAULT)
+
+  def test_replacement_drops_out(self):
+    self.quiet()
+    self.sample(320, stock=False, tx=True)
+    for t in range(330, 370, 10):
+      self.sample(t, stock=False)
+    self.assertEqual(self.h.phase, Phase.FAULT)
+
+  def test_no_handoff_without_evidence(self):
+    self.assertEqual(self.sample(0, tx=True), Phase.FAULT)
+    self.setUp()
+    self.assertEqual(self.sample(0, marker=True), Phase.FAULT)
+
+  def test_stock_never_goes_silent(self):
+    self.prime()
+    self.sample(270, marker=True)
+    for t in range(280, 780, 10):
+      self.sample(t)
+    self.assertEqual(self.h.phase, Phase.FAULT)
+
+  def test_invalid_timestamps(self):
+    for t in (259, 260, 291):
+      self.setUp()
+      self.prime()
+      self.assertEqual(self.sample(t), Phase.FAULT)
+
+  def test_readiness_loss(self):
+    for invalid in ({'healthy': False}, {'split': True}, {'ready': False}, {'marker': True}):
+      self.setUp()
+      self.quiet()
+      self.assertEqual(self.sample(320, stock=False, **invalid), Phase.FAULT)
+
+
+class TestMdxReplayReader(unittest.TestCase):
+  def setUp(self):
+    self.cp, _ = mdx_params()
+    self.reader = MdxReplayReader(self.cp)
+    self.cs = structs.CarState(canValid=True)
+    dbc = DBC[self.cp.carFingerprint][Bus.pt]
+    self.packer = [CANPacker(dbc) for _ in range(3)]
+
+  def steer(self, bus):
+    return self.packer[bus].make_can_msg('STEERING_CONTROL', bus, {})
+
+  def acc(self, **signals):
+    return self.packer[1].make_can_msg('ACC_CONTROL', 1, signals)
+
+  def feed(self, t, frames, **kwargs):
+    return self.reader.update(t * MS, frames, car_state=self.cs, safety_ready=True, **kwargs)
+
+  def test_buses_and_echo(self):
+    for t in range(0, 270, 10):
+      frames = [self.steer(2), self.steer(1)]
+      if t == 0:
+        frames.append(self.steer(0))
+      if t % 20 == 0:
+        frames.append(self.acc())
+      self.feed(t, frames, relay_open=t > 0)
+    self.assertEqual(self.reader.handoff.phase, Phase.READY)
+    self.assertEqual(self.reader.handoff.last_split, 0)
+    self.feed(270, [self.steer(2)], handoff_marker=True, relay_open=True)
+    for t in (280, 290, 300, 310):
+      # Local TX echoes must not extend the stock stream.
+      echo = self.acc()
+      self.feed(t, [self.steer(2), (echo[0], echo[1], 129)], relay_open=True)
+    self.assertEqual(self.reader.handoff.phase, Phase.QUIET)
+
+  def test_reader_does_not_infer_relay_from_silence(self):
+    for t in range(0, 610, 10):
+      self.assertEqual(self.feed(t, [self.steer(2), self.acc()]), Phase.OBSERVING)
+    self.assertEqual(self.feed(610, [self.steer(2), self.acc()], handoff_marker=True), Phase.FAULT)
+
+  def test_reader_accepts_recorded_timeout_as_failure_only(self):
+    self.assertEqual(self.feed(0, [self.steer(2), self.acc()], relay_open=True, relay_timed_out=True), Phase.FAULT)
+    self.assertIn('relay timeout', self.reader.handoff.reason)
+
+  def test_warning_before_clear_in_same_batch(self):
+    for signal in ('ACC_FAULTED', 'AEB_STATUS', 'AEB_BRAKING', 'AEB_PREPARE'):
+      self.setUp()
+      frames = iter([self.steer(2), self.acc(**{signal: 1}), self.acc()])
+      self.assertEqual(self.feed(0, frames), Phase.FAULT)
+      self.assertIn('radar fault', self.reader.handoff.reason)
+
+  def test_corrupt_or_truncated_packet(self):
+    addr, data, src = self.acc()
+    for bad in (data[:-1], data[:-1] + bytes([data[-1] ^ 1])):
+      self.setUp()
+      self.assertEqual(self.feed(0, [(addr, bad, src)]), Phase.FAULT)
+
+  def test_counter_must_advance_after_first_sample(self):
+    msg = self.steer(0)
+    self.assertEqual(self.feed(0, [msg]), Phase.OBSERVING)
+    self.assertEqual(self.feed(10, [msg]), Phase.FAULT)
+
+  def test_car_fault_is_preserved(self):
+    for key in ('accFaulted', 'canTimeout', 'steerFaultTemporary', 'steerFaultPermanent', 'stockAeb', 'stockFcw', 'canValid'):
+      self.setUp()
+      setattr(self.cs, key, key != 'canValid')
+      self.assertEqual(self.feed(0, [self.acc()]), Phase.FAULT)
+      self.assertEqual(getattr(self.cs, key), key != 'canValid')
+
+  def test_radar_warning_or_emergency_braking(self):
+    for signal in ('ACC_FAULTED', 'AEB_STATUS', 'AEB_BRAKING', 'AEB_PREPARE'):
+      self.setUp()
+      self.assertEqual(self.feed(0, [self.acc(**{signal: 1})]), Phase.FAULT)

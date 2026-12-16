@@ -215,6 +215,11 @@ class CarInterface(CarInterfaceBase):
     ret.steerLimitTimer = 0.8
     ret.radarDelay = 0.1
 
+    # Apply the interlock even for callers that only request the base parameters.
+    if candidate == CAR.ACURA_MDX_4G:
+      ret.dashcamOnly = True
+      ret.passive = True
+
     return ret
 
   @staticmethod
@@ -282,10 +287,21 @@ class CarInterface(CarInterfaceBase):
     ret.intelligentCruiseButtonManagementAvailable = candidate in (HONDA_BOSCH - HONDA_BOSCH_CANFD) or \
                                                      (candidate in HONDA_BOSCH_CANFD and not is_release_sp)
 
+    if candidate == CAR.ACURA_MDX_4G:
+      # Reassert after the EPS firmware check above, which can clear dashcamOnly.
+      # Exercise the existing TJA encoder only on the classic alternate-brake configuration.
+      # Do not change the torque envelope, speed limits or the upstream lateral tune.
+      stock_cp.dashcamOnly = True
+      if stock_cp.flags & HondaFlags.BOSCH_ALT_BRAKE and not (stock_cp.flags & (HondaFlags.BOSCH_CANFD | HondaFlags.BOSCH_RADARLESS)):
+        stock_cp.flags |= HondaFlags.BOSCH_TJA_CONTROL.value
+
     return ret
 
   @staticmethod
   def init(CP, CP_SP, can_recv, can_send, communication_control=None):
+    if CP.carFingerprint == CAR.ACURA_MDX_4G:
+      # An offline build must not start a radar handoff, even when init is called directly.
+      return
     if CP.carFingerprint in (HONDA_BOSCH - HONDA_BOSCH_RADARLESS) and CP.openpilotLongitudinalControl:
       # 0x80 silences response
       if communication_control is None:
