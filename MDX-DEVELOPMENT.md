@@ -1,6 +1,6 @@
 # 2022–24 MDX: offline development only
 
-Base: [sunnypilot/opendbc bce48b3](https://github.com/sunnypilot/opendbc/commit/bce48b33482ade404091adcf06f5e3d601769bb4). No MVL dependency.
+Base: [sunnypilot/opendbc 1ed5c23](https://github.com/sunnypilot/opendbc/commit/1ed5c2331c72d832ad39affeb09ad2eb684f75f6). No MVL dependency.
 
 **Not a driving build.** The original `ACURA_MDX_4G` platform is marked passive, skips the Honda radar initialization and returns zero actuation and no controller messages. Do not fit this branch to a vehicle. Identification and firmware queries are separate from the controller; the entire application is not a listen-only CAN tool.
 
