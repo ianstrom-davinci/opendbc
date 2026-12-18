@@ -5,6 +5,7 @@ from unittest.mock import Mock
 from opendbc.can import CANPacker
 from opendbc.car import Bus, structs
 from opendbc.car.honda.interface import CarInterface
+from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.honda.mdx_replay import Capture, Phase, Source
 from opendbc.car.honda.mdx_simulation import MdxStartupSimulation
 from opendbc.car.honda.mdx_startup import MdxTraffic, Window
@@ -224,9 +225,9 @@ class TestMdxStartupInputs(unittest.TestCase):
     self.assertEqual(r.sim.step(), Phase.FAULT)
 
   def test_bad_batch_fails_closed_before_generic_parser(self):
-    for packets in (None, True, iter([]), [()], [(1, None)], [(False, [])], [(2**64, [])], [(1, [])] * 33,
+    for packets in (None, True, iter([]), [()], [(1, None)], [(False, [])], [(2**64, [])],
                     [(1, [(1,)])], [(1, [(1, None, 1)])], [(1, [(0, bytes(65), 0)])], [(1, [(0, b'', 256)])],
-                    [(1, [(False, b'', 1)])], [(1, [(0, b'', 0)] * 513)]):
+                    [(1, [(False, b'', 1)])], [(1, [(0, b'', 0)] * 600 + [(1,)])]):
       r = Fixture()
       r.tick()
       state, _ = r.ci.update(packets)
@@ -237,6 +238,43 @@ class TestMdxStartupInputs(unittest.TestCase):
     r.tick()
     r.rx.update([(10 * MS, [(1,)])], r.state)
     self.assertFalse(r.rx.stamps or r.state.canValid or r.state.cruiseState.available)
+
+  def backlog(self, r, entries, fault_at=None):
+    packets = []
+    for i in range(entries):
+      packets.append((r.n * 10 * MS, r.frames(fault=i == fault_at)))
+      r.n += 1
+    return packets
+
+  def test_large_valid_backlog_is_processed_like_upstream(self):
+    # A late cycle delivers many acquisitions at once. They are valid data, not malformed input:
+    # the ordinary parser must see them exactly as upstream and the result must not be forced invalid.
+    for entries in (33, 40, 60, 150):
+      r, twin = Fixture(), Fixture()
+      for _ in range(12):
+        r.tick()
+        twin.state, _ = CarInterfaceBase.update(twin.ci, [(twin.n * 10 * MS, twin.frames())])
+        twin.n += 1
+      packets, same = self.backlog(r, entries), self.backlog(twin, entries)
+      # every case exceeds a limit the earlier revision enforced (32 acquisitions or 512 frames)
+      self.assertTrue(len(packets) > 32 or sum(len(frames) for _, frames in packets) > 512)
+      state, _ = r.ci.update(packets)
+      upstream, _ = CarInterfaceBase.update(twin.ci, same)
+      self.assertTrue(upstream.canValid)
+      self.assertEqual(state.canValid, upstream.canValid)
+      self.assertTrue(state.cruiseState.available and r.rx.stamps)
+      self.assertFalse(r.rx.single_sample or state.accFaulted)
+      # the next ordinary acquisition continues without a gap
+      r.tick()
+      self.assertTrue(r.state.canValid and r.rx.single_sample and r.rx.stamps)
+
+  def test_fault_inside_large_backlog_is_kept(self):
+    r = Fixture()
+    for _ in range(12):
+      r.tick()
+    state, _ = r.ci.update(self.backlog(r, 60, fault_at=30))
+    self.assertTrue(state.accFaulted)
+    self.assertFalse(state.cruiseState.available)
 
   def test_clock_screen_is_not_a_vehicle_fault(self):
     r = Fixture()

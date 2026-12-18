@@ -85,7 +85,6 @@ class MdxStartupInputs:
   Freshness bounds are conservative development screens, not measured vehicle limits.
   """
   MS = 1_000_000
-  MAX_BATCH = 512
 
   def __init__(self, cp):
     if not classic_mdx(cp):
@@ -117,21 +116,19 @@ class MdxStartupInputs:
   def fresh(self, key, ms):
     return self.time_ns is not None and key in self.stamps and 0 <= self.time_ns - self.stamps[key] < ms * self.MS
 
-  @classmethod
-  def valid_batch(cls, packets) -> bool:
-    # The native decoder delivers concrete lists/tuples. Never consume an
-    # unbounded iterator, even if a caller supplies one in a test or replay.
-    if type(packets) not in (list, tuple) or len(packets) > 32:
+  @staticmethod
+  def well_formed(packets) -> bool:
+    # Structure and types only. The native decoder delivers concrete lists/tuples;
+    # never consume an unbounded iterator, even if a test or replay supplies one.
+    # No size limit here: a large but valid backlog after a late cycle must reach the
+    # ordinary parser exactly as upstream, not be replaced by an empty update.
+    if type(packets) not in (list, tuple):
       return False
-    total = 0
     for entry in packets:
       if type(entry) not in (list, tuple) or len(entry) != 2:
         return False
       t, frames = entry
       if type(t) is not int or not 0 <= t < (1 << 64) or type(frames) not in (list, tuple):
-        return False
-      total += len(frames)
-      if total > cls.MAX_BATCH:
         return False
       for msg in frames:
         if (not isinstance(msg, (tuple, list)) or len(msg) != 3 or type(msg[0]) is not int or not 0 <= msg[0] <= 0x1fffffff or
@@ -140,7 +137,7 @@ class MdxStartupInputs:
     return True
 
   def update(self, packets, state) -> None:
-    if not self.valid_batch(packets):
+    if not self.well_formed(packets):
       packets = []
       state.canValid = False
     self.cycle += 1

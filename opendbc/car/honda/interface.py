@@ -30,9 +30,10 @@ class CarInterface(CarInterfaceBase):
   def update(self, can_packets):
     if self.mdx_startup is None:
       return super().update(can_packets)
-    # Validate before unpacking in the generic parser. Do not feed malformed
-    # packets into the base interface or publish a stale valid state.
-    valid = self.mdx_startup.valid_batch(can_packets)
+    # Validate structure before unpacking in the generic parser. Do not feed malformed
+    # packets into the base interface or publish a stale valid state. A large but
+    # well-formed backlog is processed like upstream; it is never discarded.
+    valid = self.mdx_startup.well_formed(can_packets)
     state, state_sp = super().update(can_packets if valid else [])
     if not valid:
       state.canValid = False
