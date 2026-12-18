@@ -1,5 +1,7 @@
 """No hardware, networking, diagnostic messages or recorded identifiers."""
 import unittest
+from itertools import chain
+from types import SimpleNamespace
 
 from opendbc.can import CANPacker
 from opendbc.car import Bus, gen_empty_fingerprint, structs
@@ -182,6 +184,7 @@ class TestMdxReplayReader(unittest.TestCase):
     self.cp, _ = mdx_params()
     self.reader = MdxReplayReader(self.cp)
     self.cs = structs.CarState(canValid=True)
+    self.cs.cruiseState.available = True
     dbc = DBC[self.cp.carFingerprint][Bus.pt]
     self.packer = [CANPacker(dbc) for _ in range(3)]
 
@@ -191,8 +194,158 @@ class TestMdxReplayReader(unittest.TestCase):
   def acc(self, **signals):
     return self.packer[1].make_can_msg('ACC_CONTROL', 1, signals)
 
-  def feed(self, t, frames, **kwargs):
-    return self.reader.update(t * MS, frames, car_state=self.cs, safety_ready=True, **synthetic(t * MS, True, kwargs.get('relay_open')), **kwargs)
+  def cruise(self, *, main=True, active=False):
+    return [self.packer[1].make_can_msg('SCM_FEEDBACK', 1, {'MAIN_ON': main}),
+            self.packer[1].make_can_msg('POWERTRAIN_DATA', 1, {'ACC_STATUS': active})]
+
+  def feed(self, t, frames, *, raw_cruise=True, blocked=0, **kwargs):
+    # Only this synthetic fixture supplies raw proof. A recording must contain it.
+    if raw_cruise:
+      frames = chain(frames, self.cruise())
+    return self.reader.update(t * MS, frames, car_state=self.cs, safety_ready=True, safety_tx_blocked=blocked,
+                              **synthetic(t * MS, True, kwargs.get('relay_open')), **kwargs)
+
+  def test_default_false_is_not_engagement_evidence(self):
+    # Cap'n Proto serializes absent and explicitly-false Bool fields identically.
+    paired = structs.CarState(canValid=True)
+    paired.cruiseState.available = True
+    paired.cruiseState.enabled = False
+    self.assertEqual(self.cs.to_bytes(), paired.to_bytes())
+    for excluded in (0, 1):
+      self.setUp()
+      partial = self.cruise()
+      partial.pop(excluded)
+      self.assertEqual(self.feed(0, partial, raw_cruise=False), Phase.OBSERVING)
+      self.assertIsNone(self.reader.handoff.good_since)
+      self.assertEqual(self.feed(10, [], raw_cruise=False, handoff_marker=True, relay_open=True), Phase.FAULT)
+      self.assertIn('cruise evidence', self.reader.handoff.reason)
+
+  def test_partial_cruise_data_cannot_start_readiness_clock(self):
+    for first in (0, 1):
+      self.setUp()
+      signals = self.cruise()
+      for i in range(2):
+        frames = [signals[(first + i) % 2], self.steer(2), self.acc()]
+        self.assertEqual(self.feed(i * 10, frames, raw_cruise=False, relay_open=True), Phase.OBSERVING)
+        self.assertEqual(self.reader.handoff.good_since, None if i == 0 else 10 * MS)
+
+  def test_safety_report_requires_explicit_zero_blocked_count(self):
+    for count in (1, -1, 0.0, False, None, '0'):
+      self.setUp()
+      self.assertEqual(self.feed(0, [self.steer(2), self.acc()], blocked=count, relay_open=True), Phase.FAULT)
+      self.assertIn('board rejection count', self.reader.handoff.reason)
+      self.assertEqual(self.feed(10, [self.steer(2), self.acc()], relay_open=True), Phase.FAULT)
+
+  def test_counter_only_refusal_at_marker_latches(self):
+    for t in range(0, 270, 10):
+      self.feed(t, [self.steer(2), self.acc()] + ([self.steer(0)] if t == 0 else []), relay_open=t > 0)
+    self.assertEqual(self.reader.handoff.phase, Phase.READY)
+    self.assertEqual(self.feed(270, [self.steer(2)], relay_open=True, handoff_marker=True, blocked=1), Phase.FAULT)
+    self.assertEqual(self.feed(280, [self.steer(2)], relay_open=True), Phase.FAULT)
+    self.assertIsNone(self.reader.handoff.marker)
+
+  def test_raw_cruise_conflict_in_a_batch_cannot_be_erased(self):
+    for kw in ({'main': False}, {'active': True}):
+      self.setUp()
+      self.assertEqual(self.feed(0, [*self.cruise(**kw), *self.cruise()], raw_cruise=False), Phase.FAULT)
+      self.assertIn('cruise evidence', self.reader.handoff.reason)
+
+  def test_cruise_evidence_is_physical_checked_and_fresh(self):
+    for field in (0, 1):
+      for cause in ('echo', 'wrong_bus', 'corrupt', 'repeat'):
+        self.setUp()
+        pair = self.cruise()
+        address, payload, _ = pair[field]
+        if cause == 'repeat':
+          self.assertEqual(self.feed(0, pair, raw_cruise=False), Phase.OBSERVING)
+        else:
+          if cause == 'corrupt':
+            payload = payload[:-1] + bytes([payload[-1] ^ 1])
+          pair[field] = (address, payload, {'corrupt': 1, 'echo': 129, 'wrong_bus': 0}[cause])
+        result = self.feed(10, pair, raw_cruise=False, relay_open=True)
+        if cause in ('wrong_bus', 'echo'):
+          # These are not physical evidence, not proof of corruption either.
+          self.assertEqual(result, Phase.OBSERVING)
+          self.assertIsNone(self.reader.handoff.good_since)
+          self.assertEqual(self.feed(20, [], raw_cruise=False, relay_open=True, handoff_marker=True), Phase.FAULT)
+          self.assertIn('cruise evidence', self.reader.handoff.reason)
+        else:
+          self.assertEqual(result, Phase.FAULT)
+          self.assertIn('checksum or counter', self.reader.handoff.reason)
+
+  def test_cruise_refresh_cannot_hide_an_expired_interval(self):
+    for missing, limit in ((0, 250), (1, 40)):
+      for renew_at_limit in (False, True):
+        self.setUp()
+        self.assertEqual(self.feed(0, self.cruise(), raw_cruise=False), Phase.OBSERVING)
+        for t in range(10, limit + 1, 10):
+          raw = []
+          if missing == 0 or (t == limit and renew_at_limit):
+            raw.append(self.packer[1].make_can_msg('POWERTRAIN_DATA', 1, {'ACC_STATUS': 0}))
+          if t == limit and renew_at_limit:
+            raw.append(self.packer[1].make_can_msg('SCM_FEEDBACK', 1, {'MAIN_ON': 1}))
+          self.assertEqual(self.feed(t, raw, raw_cruise=False), Phase.FAULT if t == limit else Phase.OBSERVING)
+        self.assertIn('cruise evidence', self.reader.handoff.reason)
+
+  def test_replay_requires_available_unengaged_cruise(self):
+    for change in ('unavailable', 'already_engaged', 'missing', 'not_bool'):
+      with self.subTest(change=change):
+        self.setUp()
+        if change == 'unavailable':
+          self.cs.cruiseState.available = False
+        elif change == 'already_engaged':
+          self.cs.cruiseState.enabled = True
+        else:
+          self.cs = SimpleNamespace(**{k: getattr(self.cs, k) for k in ('canValid', 'canTimeout', 'accFaulted', 'steerFaultPermanent',
+                                                                         'steerFaultTemporary', 'stockAeb', 'stockFcw', 'carFaultedNonCritical')})
+          if change == 'not_bool':
+            self.cs.cruiseState = SimpleNamespace(available=1, enabled=0)
+        self.assertEqual(self.feed(0, [self.acc()]), Phase.FAULT)
+        self.cs = structs.CarState(canValid=True)
+        self.cs.cruiseState.available = True
+        self.assertEqual(self.feed(10, [self.acc()]), Phase.FAULT)
+
+  def test_factory_engagement_cannot_be_hidden_by_same_batch_clear(self):
+    for clear in (False, True):
+      self.setUp()
+      frames = [self.acc(ACC_ENABLED=1)]
+      if clear:
+        frames.append(self.acc())
+      self.assertEqual(self.feed(0, frames), Phase.FAULT)
+      self.assertIn('stock ACC active', self.reader.handoff.reason)
+      self.assertEqual(self.feed(10, [self.acc()]), Phase.FAULT)
+
+  def test_engagement_at_ready_or_after_marker_vetoes_transition(self):
+    for stage in ('ready', 'marked', 'quiet'):
+      self.setUp()
+      for t in range(0, 270, 10):
+        self.feed(t, [self.steer(2), self.acc()] + ([self.steer(0)] if t == 0 else []), relay_open=t > 0)
+      self.assertEqual(self.reader.handoff.phase, Phase.READY)
+      t = 270
+      if stage != 'ready':
+        self.assertEqual(self.feed(t, [self.steer(2)], handoff_marker=True, relay_open=True), Phase.CONFIRMING)
+        t += 10
+      if stage == 'quiet':
+        for t in (280, 290, 300, 310):
+          self.feed(t, [self.steer(2)], relay_open=True)
+        self.assertEqual(self.reader.handoff.phase, Phase.QUIET)
+        t += 10
+      self.cs.cruiseState.enabled = True
+      self.assertEqual(self.feed(t, [self.steer(2)], relay_open=True), Phase.FAULT)
+      self.cs.cruiseState.enabled = False
+      self.assertEqual(self.feed(t + 10, [self.steer(2)], relay_open=True), Phase.FAULT)
+
+  def test_local_engagement_echo_is_not_factory_evidence(self):
+    address, data, _ = self.acc(ACC_ENABLED=1)
+    self.assertEqual(self.feed(0, [(address, data, 129)]), Phase.OBSERVING)
+    self.assertIsNone(self.reader.handoff.last_stock)
+
+  def test_board_rejection_any_bus_blocks_even_with_confirming_inputs(self):
+    for bus in range(8):
+      self.setUp()
+      self.assertEqual(self.feed(0, [self.steer(2), self.acc(), (0x123, b'', 0xC0 + bus)], relay_open=True), Phase.FAULT)
+      self.assertIn('Panda rejected', self.reader.handoff.reason)
+      self.assertEqual(self.feed(10, [self.steer(2), self.acc()], relay_open=True), Phase.FAULT)
 
   def test_buses_and_echo(self):
     for t in range(0, 270, 10):
@@ -256,6 +409,7 @@ class TestAcquisitionContract(unittest.TestCase):
     self.reader = MdxReplayReader(mdx_params()[0])
     self.h = self.reader.handoff
     self.cs = structs.CarState(canValid=True)
+    self.cs.cruiseState.available = True
 
   def sample(self, t, **changes):
     args = dict(time_ns=t, camera_rx=True, split_rx=False, stock_rx=True, healthy=True, safety_ready=True, relay_open=True,

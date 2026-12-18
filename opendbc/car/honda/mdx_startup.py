@@ -62,6 +62,18 @@ class MdxTraffic:
 RADAR_WARNINGS = ('ACC_FAULTED', 'AEB_STATUS', 'AEB_BRAKING', 'AEB_PREPARE')
 
 
+def board_rejected(source: int) -> bool:
+  # pandad/panda.h: a rejection is a local refusal, not a returned TX echo
+  # or physical traffic. The transport header carries a three-bit bus index.
+  return 0xC0 <= source < 0xC8
+
+
+def stock_issue(values) -> str:
+  if any(values[s] for s in RADAR_WARNINGS):
+    return 'radar fault or emergency braking'
+  return 'stock ACC active' if values['ACC_ENABLED'] else ''
+
+
 class MdxStartupInputs:
   """Per-interface receive state. No parser here can vote the global CAN state valid.
 
@@ -86,6 +98,7 @@ class MdxStartupInputs:
     self.acc_active: bool | None = None
     self.eps_ok = False
     self.radar_issue = ''
+    self.board_rejection_seen = False
     self.stamps: dict[str, int] = {}
     self.parsers = {}
     bus = CanBus(cp)
@@ -130,7 +143,11 @@ class MdxStartupInputs:
     self.cycle += 1
     self.single_sample = len(packets) == 1
     self.camera_rx = self.split_rx = self.stock_rx = False
-    self.error = ''
+    # Keep a board refusal for the entire observed start, including a refusal
+    # in a grouped or non-monotone acquisition. It invalidates the evaluation;
+    # it is NOT evidence of a vehicle fault or of a change to MAIN.
+    self.board_rejection_seen |= any(board_rejected(source) for _, frames in packets for _, _, source in frames)
+    self.error = 'Panda rejected a transmission' if self.board_rejection_seen else ''
     saw_fault = False
     dropout = not packets
     for t, frames in packets:
@@ -158,11 +175,13 @@ class MdxStartupInputs:
           self.split_rx = True
         elif key == 'stock':
           self.stock_rx = True
-          self.radar_issue = ''
-          if any(values[s] for s in RADAR_WARNINGS):
-            self.radar_issue = 'radar fault or emergency braking'
-          elif values['ACC_ENABLED']:
-            self.radar_issue = 'stock ACC active'
+          # Match the stock Bosch predicate on a single verified incoming frame.
+          # In Alpha mode the base parser does not subscribe to stock ACC. Preserve
+          # a positive indication through a same-batch clear, never infer it from
+          # a preparation bit, a radar fault, separate frames or our own echoes.
+          if values['AEB_STATUS'] and values['ACCEL_COMMAND'] < -1e-5:
+            state.stockAeb = True
+          self.radar_issue = stock_issue(values)
           self.error = self.error or self.radar_issue
         elif key == 'eps':
           self.eps_ok = not values['STEER_STATUS']

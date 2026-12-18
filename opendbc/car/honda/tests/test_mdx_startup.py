@@ -87,6 +87,67 @@ class TestMdxStartupInputs(unittest.TestCase):
     self.assertTrue(r.stock_alive)
     self.assertEqual(r.window, Window.WAIT)
 
+  def test_stock_braking_reaches_vehicle_state_in_both_modes(self):
+    for alpha in (False, True):
+      r = Fixture(alpha)
+      r.tick(stock=True, radar={'AEB_STATUS': 1, 'ACCEL_COMMAND': -0.5})
+      self.assertTrue(r.state.canValid and r.state.stockAeb and r.ci.CS.out.stockAeb)
+      self.assertFalse(r.state.stockFcw or r.state.accFaulted)
+      self.assertIn('emergency braking', r.rx.error)
+      r.tick(stock=True)
+      self.assertFalse(r.state.stockAeb)
+
+  def test_aeb_then_clear_in_same_acquisition(self):
+    for alpha in (False, True):
+      for grouped in (False, True):
+        r = Fixture(alpha)
+        warning = r.msg('ACC_CONTROL', AEB_STATUS=1, ACCEL_COMMAND=-1.)
+        frames = r.frames(stock=True)
+        packets = [(0, [warning]), (10 * MS, frames)] if grouped else [(0, [warning, *frames])]
+        state, _ = r.ci.update(packets)
+        self.assertTrue(state.stockAeb and r.ci.CS.out.stockAeb)
+        self.assertIn('emergency braking', r.rx.error)
+        clear, _ = r.ci.update([(20 * MS, r.frames(stock=True))])
+        self.assertFalse(clear.stockAeb)
+
+  def test_aeb_requires_both_signals_in_same_valid_stock_frame(self):
+    for alpha in (False, True):
+      for flags in ({'AEB_PREPARE': 1}, {'AEB_BRAKING': 1}, {'AEB_STATUS': 1}, {'AEB_STATUS': 1, 'ACCEL_COMMAND': 0.1},
+                    {'ACCEL_COMMAND': -1.}, {'ACC_FAULTED': 1}):
+        r = Fixture(alpha)
+        r.tick(stock=True, radar=flags)
+        self.assertFalse(r.state.stockAeb or r.state.stockFcw or r.state.accFaulted)
+        if 'ACCEL_COMMAND' not in flags or flags.get('AEB_STATUS'):
+          self.assertIn('radar fault', r.rx.error)
+      r = Fixture(alpha)
+      r.tick(before=[r.msg('ACC_CONTROL', AEB_STATUS=1)], stock=True, radar={'ACCEL_COMMAND': -1.})
+      self.assertFalse(r.state.stockAeb)
+
+  def test_corruption_other_bus_or_local_echo_cannot_create_aeb(self):
+    for case in ('wrong bus', 'echo', 'corrupted', 'bad counter'):
+      r = Fixture()
+      address, payload, bus = r.msg('ACC_CONTROL', AEB_STATUS=1, ACCEL_COMMAND=-1.)
+      if case == 'echo':
+        bus = 129
+      elif case == 'wrong bus':
+        bus = 0
+      elif case == 'corrupted':
+        payload = payload[:-1] + bytes([payload[-1] ^ 1])
+      else:
+        r.tick(stock=True)
+      r.tick(stock=False, before=[(address, payload, bus)])
+      self.assertFalse(r.state.stockAeb)
+      if case in ('corrupted', 'bad counter'):
+        self.assertIn('corrupt', r.rx.error)
+
+  def test_no_upstream_alert_is_cleared_by_startup_screen(self):
+    r = Fixture()
+    state = structs.CarState(canValid=True, stockAeb=True, stockFcw=True)
+    state.cruiseState.available = True
+    r.rx.update([(0, r.frames(stock=True))], state)
+    self.assertTrue(state.stockAeb and state.stockFcw)
+    self.assertTrue(r.rx.error)
+
   def test_brake_fault_is_never_hidden_in_either_mode(self):
     for alpha in (False, True):
       r = Fixture(alpha)
@@ -241,6 +302,36 @@ class TestMdxStartupSimulation(unittest.TestCase):
     self.assertEqual((r.sim.settle_ns, r.sim.cutover_ns), (500 * MS, 550 * MS))
     r.until(60, stock=False)
     self.assertEqual(r.sim.phase, Phase.REPLACEMENT)
+
+  def test_panda_rejection_is_not_silence_or_an_echo(self):
+    for final in (26, 31, 35, 40):
+      for bus in (0, 1, 2):
+        with self.subTest(at=final, bus=bus):
+          r = Fixture()
+          r.prime()
+          r.until(min(31, final))
+          r.until(final, stock=False)
+          slots = r.sim.acc_slots
+          self.assertNotEqual(r.sim.phase, Phase.FAULT)
+          self.assertEqual(r.tick(stock=False, before=[(0x123, b'', 0xC0 + bus)]), Phase.FAULT)
+          self.assertIn('Panda rejected', r.sim.reason)
+          self.assertFalse(r.state.accFaulted or r.state.stockAeb)
+          self.assertTrue(r.state.cruiseState.available)
+          r.until(70)
+          self.assertEqual(r.sim.acc_slots, slots)
+          self.assertTrue(r.rx.board_rejection_seen)
+          self.assertIn('Panda rejected', r.rx.error)
+
+  def test_rejection_survives_grouped_and_reversed_acquisitions(self):
+    r = Fixture()
+    r.tick(stock=True)
+    r.ci.update([(0, [(0x123, b'', 0xC1)]), (10 * MS, r.frames(stock=True))])
+    self.assertTrue(r.rx.board_rejection_seen)
+    self.assertIn('Panda rejected', r.rx.error)
+    fresh = Fixture()
+    fresh.tick(before=[(0x123, b'', 0x81)])
+    self.assertFalse(fresh.rx.board_rejection_seen)
+    self.assertFalse(fresh.rx.error)
 
   def test_missing_relay_or_safety_never_starts(self):
     for args in ({'relay': None}, {'relay': False}, {'measured': False}, {'ready': False}):
