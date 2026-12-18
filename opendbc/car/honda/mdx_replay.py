@@ -10,7 +10,8 @@ from itertools import islice
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.honda.hondacan import CanBus
-from opendbc.car.honda.values import CAR, DBC, HondaFlags
+from opendbc.car.honda.mdx_startup import RADAR_WARNINGS, classic_mdx, decode_frame
+from opendbc.car.honda.values import DBC
 
 
 class Phase(Enum):
@@ -75,9 +76,7 @@ class MdxHandoff:
   CONFIRMATION_TIMEOUT = 500 * MS
 
   def __init__(self, cp: structs.CarParams):
-    required = HondaFlags.BOSCH | HondaFlags.BOSCH_ALT_RADAR | HondaFlags.BOSCH_ALT_BRAKE
-    if (cp.carFingerprint != CAR.ACURA_MDX_4G or not cp.openpilotLongitudinalControl or
-        cp.flags & required != required or cp.flags & (HondaFlags.BOSCH_CANFD | HondaFlags.BOSCH_RADARLESS)):
+    if not classic_mdx(cp) or not cp.openpilotLongitudinalControl:
       raise ValueError('requires classic Bosch MDX with alternate brake and alpha longitudinal')
     self.phase = Phase.OBSERVING
     self.reason = ''
@@ -222,18 +221,9 @@ class MdxReplayReader:
     matches = [msg for msg in frames if msg[0] == address and msg[2] == parser.bus]
     if not matches:
       return False
-    state = parser.message_states[address]
     for msg in matches:
-      # A capture can start at any counter value. From the second frame onward
-      # require strict continuity in addition to the parser's checksum validation.
-      previous = state.counter if state.timestamps else None
-      if len(msg[1]) != state.size or address not in parser.update([(time_ns, [msg])]):
-        raise ValueError('invalid frame length, checksum or counter')
-      maximum = parser.dbc.addr_to_msg[address].sigs['COUNTER'].max_counter
-      if previous is not None and state.counter != (previous + 1) % (maximum + 1):
-        raise ValueError('invalid frame length, checksum or counter')
-      # Check each frame before a later clear one can overwrite its warning.
-      if parser is self.stock and any(parser.vl['ACC_CONTROL'][sig] for sig in ('ACC_FAULTED', 'AEB_STATUS', 'AEB_BRAKING', 'AEB_PREPARE')):
+      values = decode_frame(parser, time_ns, msg)
+      if parser is self.stock and any(values[sig] for sig in RADAR_WARNINGS):
         raise ValueError('radar fault or emergency braking')
     return True
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 import numpy as np
-from opendbc.car import get_safety_config, structs, uds
+from opendbc.car import Bus, get_safety_config, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.honda.hondacan import CanBus
+from opendbc.car.honda.mdx_startup import MdxStartupInputs, classic_mdx
 from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS
 from opendbc.car.honda.carcontroller import CarController
 from opendbc.car.honda.carstate import CarState
@@ -21,6 +22,25 @@ class CarInterface(CarInterfaceBase):
   RadarInterface = RadarInterface
 
   DRIVABLE_GEARS = (structs.CarState.GearShifter.sport,)
+
+  def __init__(self, CP, CP_SP):
+    super().__init__(CP, CP_SP)
+    self.mdx_startup = MdxStartupInputs(CP) if classic_mdx(CP) else None
+
+  def update(self, can_packets):
+    if self.mdx_startup is None:
+      return super().update(can_packets)
+    # Validate before unpacking in the generic parser. Do not feed malformed
+    # packets into the base interface or publish a stale valid state.
+    valid = self.mdx_startup.valid_batch(can_packets)
+    state, state_sp = super().update(can_packets if valid else [])
+    if not valid:
+      state.canValid = False
+    brake = self.can_parsers[Bus.pt].vl_all.get('BRAKE_MODULE', {})
+    if any(brake.get('CRUISE_FAULT', ())):
+      state.accFaulted = True
+    self.mdx_startup.update(can_packets if valid else [], state)
+    return state, state_sp
 
   @staticmethod
   def get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed):
