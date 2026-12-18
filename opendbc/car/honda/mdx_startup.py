@@ -60,6 +60,9 @@ class MdxTraffic:
 
 
 RADAR_WARNINGS = ('ACC_FAULTED', 'AEB_STATUS', 'AEB_BRAKING', 'AEB_PREPARE')
+# Existing review screens shared by passive timing analysis and raw replay.
+# These are not vehicle deadlines or reasons to suppress a vehicle alert.
+STATUS_MAX_AGE_MS = {'brake': 40, 'eps': 40, 'main': 250, 'power': 40}
 
 
 def board_rejected(source: int) -> bool:
@@ -156,6 +159,10 @@ class MdxStartupInputs:
       if self.time_ns is not None and t <= self.time_ns:
         continue
       self.time_ns = t
+      # Test the *previous* observation before any newly arrived value can
+      # hide an expired interval. Do not manufacture a CarState fault.
+      if any(key in self.stamps and not self.fresh(key, age) for key, age in STATUS_MAX_AGE_MS.items()):
+        self.error = self.error or 'expired raw status interval'
       for msg in frames:
         address, _, source = msg
         match = self.parsers.get((source, address))
@@ -214,7 +221,7 @@ class MdxStartupInputs:
       self.error = self.error or 'incomplete or corrupt acquisition'
     else:
       self.traffic.tick(self.stock_rx, self.split_rx)
-    known = self.fresh('brake', 40) and self.fresh('main', 250) and self.fresh('power', 40) and self.fresh('eps', 40)
+    known = all(self.fresh(key, age) for key, age in STATUS_MAX_AGE_MS.items())
     self.error = self.error or self.radar_issue
     if not known or not self.eps_ok or not self.main_on or self.acc_active or not state.cruiseState.available or state.cruiseState.enabled:
       self.error = self.error or 'missing or inconsistent cruise inputs'

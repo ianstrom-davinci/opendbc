@@ -198,12 +198,65 @@ class TestMdxReplayReader(unittest.TestCase):
     return [self.packer[1].make_can_msg('SCM_FEEDBACK', 1, {'MAIN_ON': main}),
             self.packer[1].make_can_msg('POWERTRAIN_DATA', 1, {'ACC_STATUS': active})]
 
-  def feed(self, t, frames, *, raw_cruise=True, blocked=0, **kwargs):
+  def raw_status(self, name, value=0):
+    field = 'CRUISE_FAULT' if name == 'BRAKE_MODULE' else 'STEER_STATUS'
+    return self.packer[1].make_can_msg(name, 1, {field: value})
+
+  def feed(self, t, frames, *, raw_cruise=True, blocked=0, omit_status=(), **kwargs):
     # Only this synthetic fixture supplies raw proof. A recording must contain it.
     if raw_cruise:
       frames = chain(frames, self.cruise())
+    frames = chain(frames, [self.raw_status(name) for name in ('BRAKE_MODULE', 'STEER_STATUS') if name not in omit_status])
     return self.reader.update(t * MS, frames, car_state=self.cs, safety_ready=True, safety_tx_blocked=blocked,
                               **synthetic(t * MS, True, kwargs.get('relay_open')), **kwargs)
+
+  def test_raw_status_absent_or_echo_cannot_qualify(self):
+    for name in ('BRAKE_MODULE', 'STEER_STATUS'):
+      for src in (None, 0, 129):
+        self.setUp()
+        for t in range(0, 540, 10):
+          frames = [self.acc(), self.steer(2)]
+          if src is not None:
+            addr, dat, _ = self.raw_status(name)
+            frames.append((addr, dat, src))
+          self.assertEqual(self.feed(t, frames, omit_status=(name,), relay_open=True), Phase.OBSERVING)
+          self.assertIsNone(self.reader.handoff.good_since)
+        self.assertEqual(self.feed(540, [], omit_status=(name,), handoff_marker=True, relay_open=True), Phase.FAULT)
+
+  def test_raw_status_late_first_sample_starts_a_new_window(self):
+    for name in ('BRAKE_MODULE', 'STEER_STATUS'):
+      self.setUp()
+      for t in range(0, 60, 10):
+        self.feed(t, [self.steer(2), self.acc()], omit_status=(name,) if t < 50 else (), relay_open=True)
+      self.assertEqual(self.reader.handoff.good_since, 50 * MS)
+
+  def test_raw_status_fault_or_error_not_erased_by_clear(self):
+    for name in ('BRAKE_MODULE', 'STEER_STATUS'):
+      for condition in ('fault', 'truncated', 'checksum', 'repeat'):
+        self.setUp()
+        for t in range(0, 270, 10):
+          self.feed(t, [self.steer(2), self.acc()] + ([self.steer(0)] if t == 0 else []), relay_open=t > 0)
+        self.assertEqual(self.reader.handoff.phase, Phase.READY)
+        addr, dat, src = self.raw_status(name, 1 if condition == 'fault' else 0)
+        if condition == 'checksum':
+          dat = dat[:-1] + bytes([dat[-1] ^ 1])
+        elif condition == 'truncated':
+          dat = dat[:-1]
+        frames = [(addr, dat, src)] * (2 if condition == 'repeat' else 1)
+        self.assertEqual(self.feed(270, frames, handoff_marker=True, relay_open=True), Phase.FAULT)
+        self.assertIsNone(self.reader.handoff.marker)
+        self.assertEqual(self.feed(280, [self.steer(2), self.acc()], relay_open=True), Phase.FAULT)
+        self.assertFalse(self.cs.accFaulted or self.cs.steerFaultTemporary or self.cs.steerFaultPermanent)
+
+  def test_raw_status_expiry_is_checked_before_refresh(self):
+    for name in ('BRAKE_MODULE', 'STEER_STATUS'):
+      for refresh in (False, True):
+        self.setUp()
+        for t in (0, 10, 20, 30, 39, 40):
+          omit = (name,) if t and not (refresh and t == 40) else ()
+          self.assertEqual(self.feed(t, [self.acc(), self.steer(2)], omit_status=omit, relay_open=True),
+                           Phase.OBSERVING if t < 40 else Phase.FAULT)
+        self.assertIn('stale', self.reader.handoff.reason)
 
   def test_default_false_is_not_engagement_evidence(self):
     # Cap'n Proto serializes absent and explicitly-false Bool fields identically.
@@ -446,6 +499,25 @@ class TestAcquisitionContract(unittest.TestCase):
         self.sample(t * MS)
       self.assertEqual(self.sample(510 * MS, handoff_marker=True), Phase.CONFIRMING)
       self.assertEqual(self.sample(520 * MS, **{key: None}), Phase.FAULT)
+
+  def test_fresh_delivery_does_not_bridge_an_acquisition_gap(self):
+    for key, source in [('safety_capture', Source.SAFETY_STATE), ('relay_capture', Source.RELAY_SENSOR)]:
+      for jump in (30, 31, 40):
+        self.setUp()
+        self.assertEqual(self.sample(30 * MS, **{key: Capture(source, 0, 0, True)}), Phase.OBSERVING)
+        phase = self.sample(40 * MS, **{key: Capture(source, jump * MS, 1, True)})
+        self.assertEqual(phase, Phase.FAULT if jump > 30 else Phase.OBSERVING)
+        if jump > 30:
+          self.assertIn('capture gap', self.h.reason)
+          self.assertEqual(self.sample(50 * MS), Phase.FAULT)
+
+  def test_delivery_time_cannot_stretch_the_measured_window(self):
+    for key, source in [('safety_capture', Source.SAFETY_STATE), ('relay_capture', Source.RELAY_SENSOR)]:
+      self.setUp()
+      for t in range(0, 520, 10):
+        stamp = t if t < 500 else t - 5
+        phase = self.sample(t * MS, **{key: Capture(source, stamp * MS, t, True)})
+        self.assertEqual(phase, Phase.READY if t == 510 else Phase.OBSERVING)
 
   def test_replayed_batch_time_cannot_rewrite_capture(self):
     self.sample(10 * MS)

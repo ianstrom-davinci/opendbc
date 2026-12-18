@@ -37,3 +37,9 @@ Still required: original successful and failed start traces with independent rel
 
 
 Do not use a boolean, CAN silence, an inferred fault-free state or a retimestamped delivery as an independent relay or safety reading. The replay observer requires separately tagged, increasing acquisition sequences and timestamps for both sources; missing evidence cannot qualify a start. Only tests manufacture synthetic samples. The recorder must establish real provenance, clock alignment and physical relay status. The reader cannot authenticate a fabricated source. The 30 ms screen is deliberately restrictive and **not** a vehicle requirement. A lower-rate log is insufficient for this test; do not interpolate it to manufacture readiness.
+
+## Physical status and acquisition continuity
+
+The offline trace reader also requires fresh physical `BRAKE_MODULE` and `STEER_STATUS` observations, even when the supplied summary is clear. Missing inputs do not start the clock. Check each physical frame, including a warning immediately followed by a clear, and check the **preceding** interval before accepting a refresh. The same 40 ms brake, steering and powertrain and 250 ms MAIN screens apply to the passive timing analysis. They are conservative development screens, not confirmed vehicle deadlines or reasons to invent a vehicle fault.
+
+For both independent channels the 30 ms review limit applies to acquisition gaps as well as delivery age. The earlier of the two latest acquisition times bounds the observation window. A lost sample cannot be covered by delivery jitter. None of this authenticates a recorder, establishes physical delivery or qualifies a vehicle transition. The original MDX `init` and `deinit` calls explicitly refuse operation; no cleanup or restoration is implied.

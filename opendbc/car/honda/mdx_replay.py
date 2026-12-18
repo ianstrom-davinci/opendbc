@@ -10,7 +10,7 @@ from itertools import islice
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.honda.hondacan import CanBus
-from opendbc.car.honda.mdx_startup import board_rejected, classic_mdx, decode_frame, stock_issue
+from opendbc.car.honda.mdx_startup import STATUS_MAX_AGE_MS, board_rejected, classic_mdx, decode_frame, stock_issue
 from opendbc.car.honda.values import DBC
 
 
@@ -135,6 +135,8 @@ class MdxHandoff:
       previous = self.last_capture.get(channel)
       if previous is not None and (capture.sequence <= previous.sequence or capture.time_ns <= previous.time_ns):
         return self.reject('repeated or reversed capture')
+      if previous is not None and capture.time_ns - previous.time_ns > self.MAX_SAMPLE_GAP:
+        return self.reject('independent capture gap')
       self.last_capture[channel] = capture
     if self.marker is not None and not complete:
       return self.reject('independent capture lost during handoff')
@@ -169,7 +171,10 @@ class MdxHandoff:
         if self.good_since is None:
           self.good_since = t
         margin = self.SPLIT_QUIET if self.last_split is not None else self.LATE_BOOT
-        if t - self.good_since >= margin:
+        # Delivery jitter cannot fill a hole in either physical stream or
+        # extend the observed window past the earlier acquisition.
+        observed_through = min(sample.time_ns for sample in self.last_capture.values())
+        if observed_through - self.good_since >= margin:
           self.phase = Phase.READY
       if event.handoff_marker:
         if self.phase != Phase.READY:
@@ -208,8 +213,8 @@ class MdxReplayReader:
 
   Inputs are individual acquisition batches. TX evidence comes separately from the
   recording, not just send intentions. A safety capture must also include the
-  original blocked count. The readiness clock waits for physical MAIN and
-  engagement inputs; incomplete windows cannot prove a successful handoff.
+  original blocked count. Wait for physical MAIN, engagement, brake-module
+  and steering status. Incomplete windows cannot prove a successful handoff.
   """
   def __init__(self, cp: structs.CarParams):
     self.handoff = MdxHandoff(cp)
@@ -220,8 +225,10 @@ class MdxReplayReader:
     self.stock = CANParser(dbc, [('ACC_CONTROL', 50)], bus.pt)
     self.main = CANParser(dbc, [('SCM_FEEDBACK', 0)], bus.pt)
     self.power = CANParser(dbc, [('POWERTRAIN_DATA', 0)], bus.pt)
-    self.last_main: int | None = None
-    self.last_power: int | None = None
+    self.brake = CANParser(dbc, [('BRAKE_MODULE', 0)], bus.pt)
+    self.eps = CANParser(dbc, [('STEER_STATUS', 0)], bus.pt)
+    self.status = {'main': self.main, 'power': self.power, 'brake': self.brake, 'eps': self.eps}
+    self.last_status: dict[str, int] = {}
 
   def _rx(self, parser, time_ns, frames):
     # Only the requested RX signal matters, not other traffic or a local transmit echo.
@@ -233,6 +240,10 @@ class MdxReplayReader:
       values = decode_frame(parser, time_ns, msg)
       if (parser is self.main and not values['MAIN_ON']) or (parser is self.power and values['ACC_STATUS']):
         raise ValueError('conflicting raw cruise evidence')
+      if parser is self.brake and values['CRUISE_FAULT']:
+        raise ValueError('raw brake cruise fault')
+      if parser is self.eps and values['STEER_STATUS']:
+        raise ValueError('raw steering status not normal')
       if parser is self.stock and (issue := stock_issue(values)):
         raise ValueError(issue)
     return True
@@ -272,17 +283,15 @@ class MdxReplayReader:
       return self.handoff.reject('unreadable batch or health')
     try:
       rx = [self._rx(parser, time_ns, frames) for parser in (self.camera, self.split, self.stock)]
-      # A missing engagement bit also reads False in a default CarState. Require
-      # physical MAIN and ACC observations, not just the reported booleans. Check
-      # continuity before a new sample can cover up a gap in the reviewed window.
-      if ((self.last_main is not None and time_ns - self.last_main >= 250 * self.handoff.MS) or
-          (self.last_power is not None and time_ns - self.last_power >= 40 * self.handoff.MS)):
-        return self.handoff.reject('stale raw cruise evidence')
-      if self._rx(self.main, time_ns, frames):
-        self.last_main = time_ns
-      if self._rx(self.power, time_ns, frames):
-        self.last_power = time_ns
-      pending = self.last_main is None or self.last_power is None
+      # Default false fields in a summary are not proof of a clear fault or
+      # disengagement. Require the physical inputs on their original buses.
+      for key, age_ms in STATUS_MAX_AGE_MS.items():
+        last = self.last_status.get(key)
+        if last is not None and time_ns - last >= age_ms * self.handoff.MS:
+          return self.handoff.reject('stale raw cruise evidence: ' + key)
+        if self._rx(self.status[key], time_ns, frames):
+          self.last_status[key] = time_ns
+      pending = len(self.last_status) != len(STATUS_MAX_AGE_MS)
     except ValueError as exc:
       return self.handoff.reject(str(exc))
     return self.handoff.observe(Observation(time_ns, *rx, healthy, safety_ready, handoff_marker, replacement_tx,

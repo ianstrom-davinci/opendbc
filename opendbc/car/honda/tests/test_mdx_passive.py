@@ -52,6 +52,17 @@ class TestMdxPassive(unittest.TestCase):
             self.assertEqual(messages, [])
             self.assertEqual((output.torque, output.torqueOutputCan, output.accel, output.gas, output.brake), (0, 0, 0, 0, 0))
 
+  def test_inhibited_init_and_cleanup_are_not_success(self):
+    for alpha in (False, True):
+      for alt in (False, True):
+        cp, cp_sp = mdx_params(alpha=alpha, alt_brake=alt)
+        trap = Mock(side_effect=AssertionError('unexpected transport'))
+        with patch('opendbc.car.honda.interface.disable_ecu', trap):
+          self.assertIs(CarInterface.init(cp, cp_sp, trap, trap), False)
+          with patch.object(CarInterface, 'init', trap):
+            self.assertIs(CarInterface.deinit(cp, trap, trap), False)
+        trap.assert_not_called()
+
   def test_tja_candidate_preserves_limits(self):
     for alpha in (False, True):
       cp, cp_sp = mdx_params(alpha=alpha)

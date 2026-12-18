@@ -320,8 +320,8 @@ class CarInterface(CarInterfaceBase):
   @staticmethod
   def init(CP, CP_SP, can_recv, can_send, communication_control=None):
     if CP.carFingerprint == CAR.ACURA_MDX_4G:
-      # An offline build must not start a radar handoff, even when init is called directly.
-      return
+      # Explicit refusal, not the ordinary implicit return from Honda init.
+      return False
     if CP.carFingerprint in (HONDA_BOSCH - HONDA_BOSCH_RADARLESS) and CP.openpilotLongitudinalControl:
       # 0x80 silences response
       if communication_control is None:
@@ -331,6 +331,10 @@ class CarInterface(CarInterfaceBase):
 
   @staticmethod
   def deinit(CP, can_recv, can_send):
+    if CP.carFingerprint == CAR.ACURA_MDX_4G:
+      # No initialization was authorized. Do not re-enter init with the
+      # legacy cleanup argument order, or claim a physical restoration.
+      return False
     communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, 0x80 | uds.CONTROL_TYPE.ENABLE_RX_ENABLE_TX,
                                    uds.MESSAGE_TYPE.NORMAL_AND_NETWORK_MANAGEMENT])
     CarInterface.init(CP, can_recv, can_send, communication_control)

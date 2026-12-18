@@ -358,6 +358,22 @@ class TestMdxStartupSimulation(unittest.TestCase):
         r.until(70)
         self.assertEqual((r.sim.phase, r.sim.reason, r.sim.acc_slots), (Phase.FAULT, first, count))
 
+  def test_new_frame_must_not_conceal_an_expired_signal(self):
+    for name, limit in (('BRAKE_MODULE', 40), ('STEER_STATUS', 40), ('POWERTRAIN_DATA', 40), ('SCM_FEEDBACK', 250)):
+      for delta in (0, -1):
+        f = Fixture()
+        f.tick(ms=0, stock=True)
+        for t in range(10, limit, 10):
+          f.tick(ms=t, omit=(name,), stock=True)
+          self.assertNotEqual(f.sim.phase, Phase.FAULT)
+        phase = f.tick(ms=limit + delta, stock=True)
+        self.assertEqual(phase == Phase.FAULT, delta == 0, name)
+        self.assertFalse(f.state.accFaulted)
+        self.assertTrue(f.state.cruiseState.available)
+        if not delta:
+          self.assertIn('expired', f.sim.reason)
+          self.assertEqual(f.tick(ms=limit + 10, stock=True), Phase.FAULT)
+
   def test_lost_stock_during_settling_never_retries(self):
     r = Fixture()
     r.prime()
